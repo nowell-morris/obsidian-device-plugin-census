@@ -3,7 +3,7 @@
 // plugins (one note per device, so devices never edit the same file through Sync).
 // A dashboard note (Dataview) compares the devices. Optionally moves the config
 // folder to .obsidian-<device>.
-const { Plugin, PluginSettingTab, Setting, Notice, Platform, TFile, TFolder, Modal, requestUrl, normalizePath, apiVersion } = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Notice, Platform, TFile, TFolder, Modal, SuggestModal, requestUrl, normalizePath, apiVersion } = require('obsidian');
 
 const DEFAULT_FOLDER = 'Device Plugin Census';
 const DEFAULT_DASHBOARD = 'Device Plugin Census.md';
@@ -75,15 +75,21 @@ if (!devs.length) dv.paragraph("_No devices have reported yet._");
 
 ## Wanted on every device
 
-Add plugin ids to \`want_everywhere\` in this note's properties. Each device then offers to install or enable the ones it lacks (nothing is installed without you); one you decline there shows as ✖ and isn't asked about again.
+Add plugin ids to \`want_everywhere\` in this note's properties. Each device then offers to install or enable the ones it lacks (nothing is installed without you); one you decline there shows as ✖ and isn't asked about again. Easiest: press ☆ beside a plugin in *Every plugin* below to add it (★ means wanted; press again to remove), or ✕ here to take it off.
 
 \`\`\`dataviewjs
 const folder = app.plugins.plugins["device-plugin-census"]?.dataFolder?.() ?? "${DEFAULT_FOLDER}";
 const devs = dv.pages(\`"\${folder}"\`).where(p => p.device && p.census_version).sort(p => p.device);
 const want = dv.current().want_everywhere || [];
+const dashFile = app.vault.getAbstractFileByPath(dv.current().file.path);
+const setWant = (id, on) => app.fileManager.processFrontMatter(dashFile, fm => {
+  const w = Array.isArray(fm.want_everywhere) ? fm.want_everywhere.map(String) : [];
+  fm.want_everywhere = on ? (w.includes(id) ? w : [...w, id]) : w.filter(x => x !== id); });
+const btn = (text, title, fn) => { const b = document.createElement("button"); b.textContent = text; b.title = title;
+  b.onclick = e => { e.preventDefault(); e.stopPropagation(); fn(); }; return b; };
 const mobile = d => /^(android|ipad|iphone)/.test(String(d.platform || ""));
 if (!want.length) dv.paragraph("_Nothing listed yet._");
-else dv.table(["Plugin", ...devs.map(d => d.device), "Not enabled on"], want.map(id => {
+else dv.table(["Plugin", ...devs.map(d => d.device), "Not enabled on", ""], want.map(id => {
   const any = devs.flatMap(d => d.plugins || []).find(p => p.id === id);
   const desk = !!(any && any.desktop_only);
   const st = devs.map(d => { const x = (d.plugins || []).find(p => p.id === id);
@@ -91,7 +97,8 @@ else dv.table(["Plugin", ...devs.map(d => d.device), "Not enabled on"], want.map
     if ((d.declined_wanted || []).includes(id)) return "✖";
     return x ? "⏸" : (desk && mobile(d) ? "n/a" : "—"); });
   const missing = devs.filter((d, i) => !["✅", "n/a", "✖"].includes(st[i])).map(d => d.device);
-  return [(any ? any.name : id) + (desk ? " 🖥" : ""), ...st, missing.length ? missing.join(", ") : "everywhere ✓"];
+  return [(any ? any.name : id) + (desk ? " 🖥" : ""), ...st, missing.length ? missing.join(", ") : "everywhere ✓",
+    btn("✕", "Remove from want_everywhere", () => setWant(id, false))];
 }));
 \`\`\`
 
@@ -103,8 +110,15 @@ const devs = dv.pages(\`"\${folder}"\`).where(p => p.device && p.census_version)
 const names = devs.map(d => d.device).array();
 const mob = new Set(devs.filter(d => /^(android|ipad|iphone)/.test(String(d.platform || ""))).map(d => d.device).array());
 const all = new Map();
+const wanted = new Set((dv.current().want_everywhere || []).map(String));
+const dashFile = app.vault.getAbstractFileByPath(dv.current().file.path);
+const setWant = (id, on) => app.fileManager.processFrontMatter(dashFile, fm => {
+  const w = Array.isArray(fm.want_everywhere) ? fm.want_everywhere.map(String) : [];
+  fm.want_everywhere = on ? (w.includes(id) ? w : [...w, id]) : w.filter(x => x !== id); });
+const btn = (text, title, fn) => { const b = document.createElement("button"); b.textContent = text; b.title = title;
+  b.onclick = e => { e.preventDefault(); e.stopPropagation(); fn(); }; return b; };
 for (const d of devs) for (const p of (d.plugins || [])) {
-  const e = all.get(p.id) || { name: p.name, summary: p.summary, url: p.url, desk: false, st: {} };
+  const e = all.get(p.id) || { id: p.id, name: p.name, summary: p.summary, url: p.url, desk: false, st: {} };
   if (!e.url && p.url) e.url = p.url;
   if (!e.summary && p.summary) e.summary = p.summary;
   if (p.desktop_only) e.desk = true;
@@ -114,12 +128,14 @@ for (const d of devs) for (const p of (d.plugins || [])) {
 const link = u => !u ? "" : u.includes("github.com/") ? \`[\${u.replace(/^https:\\/\\/github\\.com\\//, "")}](\${u})\` : \`[site](\${u})\`;
 const rows = [...all.values()].sort((a, b) => a.name.localeCompare(b.name)).map(e => {
   const can = names.filter(n => !(e.desk && mob.has(n)));
-  return [e.name + (e.desk ? " 🖥" : ""), link(e.url), e.summary || "",
+  const w = wanted.has(e.id);
+  return [btn(w ? "★" : "☆", w ? "Wanted everywhere: press to remove" : "Press to want it on every device", () => setWant(e.id, !w)),
+    e.name + (e.desk ? " 🖥" : ""), link(e.url), e.summary || "",
     ...names.map(n => e.st[n] || (e.desk && mob.has(n) ? "n/a" : "—")),
     \`\${can.filter(n => e.st[n] === "✅").length}/\${can.length}\`];
 });
 dv.paragraph(\`**\${rows.length} plugins across \${names.length} devices**\`);
-dv.table(["Plugin", "GitHub", "What it does", ...names, "On"], rows);
+dv.table(["★", "Plugin", "GitHub", "What it does", ...names, "On"], rows);
 \`\`\`
 
 ## Adding a device
@@ -160,6 +176,7 @@ module.exports = class DevicePluginCensus extends Plugin {
     this.addSettingTab(new CensusSettings(this.app, this));
     this.addCommand({ id: 'update-now', name: 'Update this device now', callback: () => this.run(true) });
     this.addCommand({ id: 'check-wanted', name: 'Check wanted plugins (want_everywhere) on this device', callback: () => this.checkWanted(true) });
+    this.addCommand({ id: 'toggle-wanted', name: 'Add or remove a plugin on the want_everywhere list', callback: () => new WantPickModal(this.app, this).open() });
     this.addCommand({ id: 'create-dashboard', name: 'Create dashboard note', callback: () => this.createDashboard() });
     this.addCommand({ id: 'move-config-folder', name: 'Move config folder to .obsidian-<device name> and restart', callback: () => this.moveConfig() });
     this.addCommand({ id: 'remove-old-config-folder', name: 'Delete the old config folder (after a move)', callback: () => this.removeOldConfig(false) });
@@ -403,6 +420,17 @@ module.exports = class DevicePluginCensus extends Plugin {
     try { const v = JSON.parse(this.local(DECLINED_KEY) || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; }
   }
   setDeclined(list) { list = [...new Set(list)].sort(); this.setLocal(DECLINED_KEY, list.length ? JSON.stringify(list) : null); }
+  isWanted(id) { return this.wantedList().includes(id); }
+  // Adds or removes an id in the dashboard's want_everywhere property.
+  async setWanted(id, on) {
+    const d = this.findDashboard();
+    if (!d) { new Notice('Device Plugin Census: there is no dashboard note yet; create it first.', 8000); return false; }
+    await this.app.fileManager.processFrontMatter(d, fm => {
+      const w = Array.isArray(fm.want_everywhere) ? fm.want_everywhere.map(x => String(x)) : [];
+      fm.want_everywhere = on ? (w.includes(id) ? w : [...w, id]) : w.filter(x => x !== id);
+    });
+    return true;
+  }
   async decline(id) { this.setDeclined([...this.declined(), id]); await this.run(false); }
   async undecline(id) { this.setDeclined(this.declined().filter(x => x !== id)); this.wantedShown.delete(id); await this.run(false); }
 
@@ -576,6 +604,27 @@ class ConfirmModal extends Modal {
   onClose() { this.contentEl.empty(); }
 }
 
+// Command palette picker: every plugin installed here or reported by any device.
+class WantPickModal extends SuggestModal {
+  constructor(app, plugin) {
+    super(app); this.p = plugin;
+    this.setPlaceholder('Plugin to add to (★) or remove from want_everywhere');
+    const all = new Map();
+    for (const m of Object.values(app.plugins.manifests || {})) all.set(m.id, m.name || m.id);
+    for (const f of app.vault.getMarkdownFiles()) {
+      const fm = app.metadataCache.getFileCache(f)?.frontmatter;
+      if (fm && fm.census_version && Array.isArray(fm.plugins)) for (const x of fm.plugins) if (x && x.id && !all.has(x.id)) all.set(x.id, x.name || x.id);
+    }
+    this.items = [...all].map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name));
+  }
+  getSuggestions(q) { q = q.toLowerCase(); return this.items.filter(i => (i.name + ' ' + i.id).toLowerCase().includes(q)); }
+  renderSuggestion(i, el) { el.setText(`${this.p.isWanted(i.id) ? '★' : '☆'} ${i.name} (${i.id})`); }
+  async onChooseSuggestion(i) {
+    const on = !this.p.isWanted(i.id);
+    if (await this.p.setWanted(i.id, on)) new Notice(`Device Plugin Census: ${i.name} ${on ? 'added to' : 'removed from'} want_everywhere.`);
+  }
+}
+
 class WantedModal extends Modal {
   constructor(app, plugin) { super(app); this.p = plugin; }
   onOpen() { this.render(); }
@@ -716,6 +765,12 @@ class CensusSettings extends PluginSettingTab {
       if (ok.length) wantEl.createEl('p', { text: `Enabled here (or n/a): ${ok.map(w => w.name).join(', ')}`, cls: 'setting-item-description' });
       for (const w of list.filter(w => !w.enabled && !w.na)) p.wantedRow(wantEl, w, redraw, null);
     });
+    const det = containerEl.createEl('details');
+    det.createEl('summary', { text: 'Mark plugins installed here as wanted on every device' });
+    const wanted = new Set(p.wantedList());
+    for (const m of Object.values(this.app.plugins.manifests || {}).sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id)))
+      new Setting(det).setName(m.name || m.id).setDesc(m.id)
+        .addToggle(t => t.setValue(wanted.has(m.id)).onChange(v => p.setWanted(m.id, v)));
     new Setting(containerEl).setName('This device').setHeading();
     new Setting(containerEl)
       .setName('Update now')

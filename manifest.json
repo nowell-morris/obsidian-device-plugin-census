@@ -1,8 +1,8 @@
 {
   "id": "device-plugin-census",
   "name": "Device Plugin Census",
-  "version": "2.4.0",
-  "minAppVersion": "1.4.0",
+  "version": "2.5.0",
+  "minAppVersion": "1.4.4",
   "description": "Each device writes its installed and enabled plugins to a note, and a dashboard compares devices. Can also move the config folder to .obsidian-<device>.",
   "author": "Nowell Morris",
   "isDesktopOnly": false,
