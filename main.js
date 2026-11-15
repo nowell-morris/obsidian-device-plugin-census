@@ -15,6 +15,7 @@ const NAME_KEY = 'device-name';                    // per device, never synced
 const REPOS_KEY = 'repos';
 const OLD_DIR_KEY = 'old-config-dir';              // per device: folder we moved away from
 const SETUP_KEY = 'setup-done';                    // per device: user confirmed name and folder
+const DECLINED_KEY = 'declined-wanted';            // per device: want_everywhere ids the user said no to
 const NAME_FILES = ['device-plugin-census-name.txt', 'device-census-name.txt'];
 const REPOS_URL = 'https://raw.githubusercontent.com/obsidianmd/obsidian-releases/master/community-plugins.json';
 const REPOS_MAX_AGE = 7 * 24 * 3600 * 1000;
@@ -56,7 +57,7 @@ want_everywhere: []
 
 Every Obsidian plugin on every device. Each device running **Device Plugin Census** keeps its own note in the data folder; these tables (Dataview) compare them. Needs the **Dataview** plugin with JavaScript queries enabled.
 
-✅ enabled · ⏸ installed but off · — not installed · 🖥 desktop only (n/a on phones and tablets)
+✅ enabled · ⏸ installed but off · — not installed · ✖ declined on that device · 🖥 desktop only (n/a on phones and tablets)
 
 Plugins removed from a device, and why: [[${removedLink}]]
 
@@ -74,7 +75,7 @@ if (!devs.length) dv.paragraph("_No devices have reported yet._");
 
 ## Wanted on every device
 
-Add plugin ids to \`want_everywhere\` in this note's properties.
+Add plugin ids to \`want_everywhere\` in this note's properties. Each device then offers to install or enable the ones it lacks (nothing is installed without you); one you decline there shows as ✖ and isn't asked about again.
 
 \`\`\`dataviewjs
 const folder = app.plugins.plugins["device-plugin-census"]?.dataFolder?.() ?? "${DEFAULT_FOLDER}";
@@ -85,8 +86,11 @@ if (!want.length) dv.paragraph("_Nothing listed yet._");
 else dv.table(["Plugin", ...devs.map(d => d.device), "Not enabled on"], want.map(id => {
   const any = devs.flatMap(d => d.plugins || []).find(p => p.id === id);
   const desk = !!(any && any.desktop_only);
-  const st = devs.map(d => { const x = (d.plugins || []).find(p => p.id === id); return x ? (x.enabled ? "✅" : "⏸") : (desk && mobile(d) ? "n/a" : "—"); });
-  const missing = devs.filter((d, i) => st[i] !== "✅" && st[i] !== "n/a").map(d => d.device);
+  const st = devs.map(d => { const x = (d.plugins || []).find(p => p.id === id);
+    if (x && x.enabled) return "✅";
+    if ((d.declined_wanted || []).includes(id)) return "✖";
+    return x ? "⏸" : (desk && mobile(d) ? "n/a" : "—"); });
+  const missing = devs.filter((d, i) => !["✅", "n/a", "✖"].includes(st[i])).map(d => d.device);
   return [(any ? any.name : id) + (desk ? " 🖥" : ""), ...st, missing.length ? missing.join(", ") : "everywhere ✓"];
 }));
 \`\`\`
@@ -147,6 +151,7 @@ module.exports = class DevicePluginCensus extends Plugin {
   async onload() {
     this.settings = Object.assign({}, await this.loadData());   // only what the user set
     this.fileName = '';
+    this.wantedShown = new Set();   // ids already offered in this session
     for (const f of NAME_FILES) {
       try { this.fileName = slug((await this.app.vault.adapter.read(normalizePath(this.app.vault.configDir + '/' + f))).trim()); }
       catch (e) { /* no file */ }
@@ -154,6 +159,7 @@ module.exports = class DevicePluginCensus extends Plugin {
     }
     this.addSettingTab(new CensusSettings(this.app, this));
     this.addCommand({ id: 'update-now', name: 'Update this device now', callback: () => this.run(true) });
+    this.addCommand({ id: 'check-wanted', name: 'Check wanted plugins (want_everywhere) on this device', callback: () => this.checkWanted(true) });
     this.addCommand({ id: 'create-dashboard', name: 'Create dashboard note', callback: () => this.createDashboard() });
     this.addCommand({ id: 'move-config-folder', name: 'Move config folder to .obsidian-<device name> and restart', callback: () => this.moveConfig() });
     this.addCommand({ id: 'remove-old-config-folder', name: 'Delete the old config folder (after a move)', callback: () => this.removeOldConfig(false) });
@@ -387,6 +393,93 @@ module.exports = class DevicePluginCensus extends Plugin {
     return out;
   }
 
+  // ---- Wanted plugins: the dashboard's want_everywhere list ----
+  wantedList() {
+    const d = this.findDashboard();
+    const w = d && this.app.metadataCache.getFileCache(d)?.frontmatter?.want_everywhere;
+    return Array.isArray(w) ? [...new Set(w.map(x => String(x == null ? '' : x).trim()).filter(Boolean))] : [];
+  }
+  declined() {
+    try { const v = JSON.parse(this.local(DECLINED_KEY) || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; }
+  }
+  setDeclined(list) { list = [...new Set(list)].sort(); this.setLocal(DECLINED_KEY, list.length ? JSON.stringify(list) : null); }
+  async decline(id) { this.setDeclined([...this.declined(), id]); await this.run(false); }
+  async undecline(id) { this.setDeclined(this.declined().filter(x => x !== id)); this.wantedShown.delete(id); await this.run(false); }
+
+  // Each wanted id with its state here, plus name/url/desktop-only from other devices' notes.
+  async wantedStatus() {
+    const want = this.wantedList();
+    if (!want.length) return [];
+    const pm = this.app.plugins, en = pm.enabledPlugins || new Set(), dec = new Set(this.declined());
+    const known = {};
+    for (const f of this.app.vault.getMarkdownFiles()) {
+      const fm = this.app.metadataCache.getFileCache(f)?.frontmatter;
+      if (!fm || !fm.census_version || !Array.isArray(fm.plugins)) continue;
+      for (const p of fm.plugins) if (p && p.id) {
+        const k = known[p.id] || (known[p.id] = {});
+        for (const key of ['name', 'summary', 'url']) if (!k[key] && p[key]) k[key] = p[key];
+        if (p.desktop_only) k.desktop_only = true;
+      }
+    }
+    const repos = await this.repoMap();
+    return want.map(id => {
+      const m = (pm.manifests || {})[id], k = known[id] || {};
+      const desk = m ? !!m.isDesktopOnly : !!k.desktop_only;
+      return {
+        id, name: (m && m.name) || k.name || id, summary: k.summary || (m ? summarize(m.description) : ''),
+        installed: !!m, enabled: en.has(id), declined: dec.has(id), na: Platform.isMobile && desk,
+        community: !!repos[id], url: repos[id] || k.url || '',
+      };
+    });
+  }
+  async pendingWanted() { return (await this.wantedStatus()).filter(w => !w.enabled && !w.na && !w.declined); }
+
+  // Pop up once per session for each wanted plugin this device lacks (not declined).
+  async checkWanted(force) {
+    if (!force && this.settings.promptWanted === false) return;
+    const pend = await this.pendingWanted();
+    if (!force && !pend.some(w => !this.wantedShown.has(w.id))) return;
+    for (const w of pend) this.wantedShown.add(w.id);
+    new WantedModal(this.app, this).open();
+  }
+
+  // Opens the plugin's page in Community plugins, where the user installs it.
+  openInstall(id) {
+    const h = this.app.workspace?.protocolHandlers?.get?.('show-plugin');
+    if (typeof h === 'function') { try { h({ action: 'show-plugin', id }); return; } catch (e) { /* fall back */ } }
+    window.open('obsidian://show-plugin?id=' + encodeURIComponent(id));
+  }
+  async enableWanted(w) {
+    const pm = this.app.plugins;
+    try {
+      if (typeof pm.enablePluginAndSave === 'function') await pm.enablePluginAndSave(w.id); else await pm.enablePlugin(w.id);
+      new Notice(`Device Plugin Census: enabled ${w.name}.`);
+    } catch (e) { new Notice(`Device Plugin Census: couldn't enable ${w.name}. ${e}`, 10000); }
+    await this.run(false);
+  }
+
+  // One row with its buttons, for the popup and the settings tab. done() redraws;
+  // leaving() runs before Community plugins opens on top.
+  wantedRow(el, w, done, leaving) {
+    const s = new Setting(el).setName(w.name + (w.name !== w.id ? ` (${w.id})` : ''));
+    if (w.declined) {
+      s.setDesc('You declined it on this device, so it is not offered here.');
+      s.addButton(b => b.setButtonText('Ask again').onClick(async () => { await this.undecline(w.id); done(); }));
+      return;
+    }
+    if (w.installed) {
+      s.setDesc((w.summary ? w.summary + '. ' : '') + 'Installed here but turned off.');
+      s.addButton(b => b.setButtonText('Enable').setCta().onClick(async () => { await this.enableWanted(w); done(); }));
+    } else if (w.community) {
+      s.setDesc((w.summary ? w.summary + '. ' : '') + 'Not installed. Install opens it in Community plugins; install and enable it there.');
+      s.addButton(b => b.setButtonText('Install…').setCta().onClick(() => { if (leaving) leaving(); this.openInstall(w.id); }));
+    } else {
+      s.setDesc('Not installed, and not in the community list: add it with BRAT' + (w.url && w.url.includes('github.com/') ? ` (${w.url.replace(/^https:\/\/github\.com\//, '')})` : '') + '.');
+      if (w.url) s.addButton(b => b.setButtonText('Open page').onClick(() => window.open(w.url)));
+    }
+    s.addButton(b => b.setButtonText('Not on this device').onClick(async () => { await this.decline(w.id); done(); }));
+  }
+
   async run(manual) {
     // A new device writes nothing until the user has seen what's already in the
     // vault and confirmed its name and folder.
@@ -423,6 +516,7 @@ module.exports = class DevicePluginCensus extends Plugin {
       'census_version: ' + JSON.stringify(this.manifest.version),
       'enabled_count: ' + on.length,
       'installed_count: ' + plugins.length,
+      ...(this.declined().length ? ['declined_wanted: ' + JSON.stringify(this.declined())] : []),
       'tags:',
       '  - device-plugin-census',
       'plugins:',
@@ -466,6 +560,7 @@ module.exports = class DevicePluginCensus extends Plugin {
     const firstRun = !this.ranOnce && !manual;
     this.ranOnce = true;
     await this.autoDashboard(firstRun);
+    try { await this.checkWanted(false); } catch (e) { console.error('Device Plugin Census: wanted-plugin check failed', e); }
   }
 };
 
@@ -477,6 +572,24 @@ class ConfirmModal extends Modal {
     new Setting(this.contentEl)
       .addButton(b => b.setButtonText('Cancel').onClick(() => this.close()))
       .addButton(b => b.setButtonText('Delete').setWarning().onClick(async () => { this.close(); await this.onYes(); }));
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
+class WantedModal extends Modal {
+  constructor(app, plugin) { super(app); this.p = plugin; }
+  onOpen() { this.render(); }
+  async render() {
+    const p = this.p, c = this.contentEl, items = await p.pendingWanted();
+    c.empty();
+    this.titleEl.setText('Device Plugin Census: wanted plugins');
+    if (!items.length) {
+      c.createEl('p', { text: `Every plugin on the want_everywhere list is enabled on ${p.deviceName()} (or declined here).` });
+    } else {
+      c.createEl('p', { text: `The dashboard's want_everywhere list has ${items.length} plugin${items.length > 1 ? 's' : ''} that ${items.length > 1 ? "aren't" : "isn't"} enabled on ${p.deviceName()}. Nothing is installed for you. "Not on this device" stops this device asking about it. Close this to decide later in Device Plugin Census settings.` });
+      for (const w of items) p.wantedRow(c, w, () => this.render(), () => this.close());
+    }
+    new Setting(c).addButton(b => b.setButtonText(items.length ? 'Later' : 'Close').onClick(() => this.close()));
   }
   onClose() { this.contentEl.empty(); }
 }
@@ -589,6 +702,21 @@ class CensusSettings extends PluginSettingTab {
         : `Using ${this.app.vault.configDir}. Move copies it to ${target || '.obsidian-<device name>'}, switches Obsidian to the copy and restarts. The old folder stays until you delete it.`)
       .addButton(b => b.setButtonText('Move and restart').setDisabled(!target || this.app.vault.configDir === target).onClick(() => p.moveConfig()))
       .addButton(b => b.setButtonText('Delete old folder').onClick(() => p.removeOldConfig(false)));
+    new Setting(containerEl).setName('Wanted plugins').setHeading();
+    new Setting(containerEl)
+      .setName('Offer missing wanted plugins')
+      .setDesc("When a plugin on the dashboard's want_everywhere list isn't enabled here, show a popup offering to install or enable it. Declined plugins are remembered on this device and never offered again.")
+      .addToggle(t => t.setValue(p.settings.promptWanted !== false)
+        .onChange(async v => { p.settings.promptWanted = v; await p.saveData(p.settings); }));
+    const wantEl = containerEl.createDiv();
+    const redraw = () => this.display();
+    p.wantedStatus().then(list => {
+      if (!list.length) { wantEl.createEl('p', { text: 'The want_everywhere list is empty (or there is no dashboard note yet).', cls: 'setting-item-description' }); return; }
+      const ok = list.filter(w => w.enabled || w.na);
+      if (ok.length) wantEl.createEl('p', { text: `Enabled here (or n/a): ${ok.map(w => w.name).join(', ')}`, cls: 'setting-item-description' });
+      for (const w of list.filter(w => !w.enabled && !w.na)) p.wantedRow(wantEl, w, redraw, null);
+    });
+    new Setting(containerEl).setName('This device').setHeading();
     new Setting(containerEl)
       .setName('Update now')
       .setDesc(`Writes ${p.dataFolder()}/${p.deviceName() || '<device>'}.md`)
