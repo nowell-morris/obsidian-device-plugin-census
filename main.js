@@ -14,7 +14,11 @@ const OLD_PREFIX = 'device-census:';               // keys from 1.x, read once
 const NAME_KEY = 'device-name';                    // per device, never synced
 const REPOS_KEY = 'repos';                         // 2.5 and older: id -> url only; dropped on first fetch
 const CATALOG_KEY = 'catalog';                     // community list: id -> [repo, name, author]
-const SETTINGS_DECLINED_KEY = 'settings-declined'; // per device: {plugin id: saved stamp the user said no to}
+const SETTINGS_DECLINED_KEY = 'settings-declined'; // per device: {plugin id: '1'} = don't sync that plugin's settings here
+const SETTINGS_SYNCED_KEY = 'settings-synced';     // per device: {plugin id: saved stamp of the push last applied here}
+const LOCAL_ACK_KEY = 'settings-local-ack';      // per device: {plugin id: saved stamp} = 'leave my local change for now' for that push
+const ISSUES_URL = 'https://github.com/nowell-morris/obsidian-device-plugin-census/issues';
+const HISTORY_SUB = 'History';                     // under the shared folder: every push, per plugin
 const SHARED_SUB = 'Shared settings';              // under the data folder: one note per shared plugin
 // Words that mark a setting as a secret; such keys are never written to a shared note.
 const SECRET_WORDS = new Set(['key', 'apikey', 'token', 'secret', 'password', 'passwd', 'pass', 'auth', 'authorization', 'cookie', 'credential', 'credentials', 'session', 'bearer', 'jwt']);
@@ -73,8 +77,11 @@ const folder = app.plugins.plugins["device-plugin-census"]?.dataFolder?.() ?? "$
 const devs = dv.pages(\`"\${folder}"\`).where(p => p.device && p.census_version).sort(p => p.device);
 const ago = t => { if (!t) return ""; const h = (Date.now() - new Date(String(t)).getTime()) / 36e5;
   return h < 1 ? "< 1 h ago" : h < 48 ? Math.round(h) + " h ago" : Math.round(h / 24) + " days ago"; };
-dv.table(["Device", "Platform", "Config folder", "Obsidian", "Last seen", "Enabled", "Installed"],
-  devs.map(p => [p.file.link, p.platform, "\`" + p.config_dir + "\`", p.obsidian_api, ago(p.last_seen), p.enabled_count, p.installed_count]));
+const vnum = v => String(v || "0").split(".").map(Number).reduce((a, x) => a * 1000 + (x || 0), 0);
+const newest = devs.array().reduce((m, p) => vnum(p.census_version) > vnum(m) ? String(p.census_version) : m, "0");
+dv.table(["Device", "Platform", "Config folder", "Obsidian", "Census", "Last seen", "Enabled", "Installed"],
+  devs.map(p => [p.file.link, p.platform, "\`" + p.config_dir + "\`", p.obsidian_api,
+    p.census_version + (vnum(p.census_version) < vnum(newest) ? " ⚠ update in BRAT" : ""), ago(p.last_seen), p.enabled_count, p.installed_count]));
 if (!devs.length) dv.paragraph("_No devices have reported yet._");
 \`\`\`
 
@@ -88,7 +95,9 @@ const devs = dv.pages(\`"\${folder}"\`).where(p => p.device && p.census_version)
 const want = dv.current().want_everywhere || [];
 const cp = app.plugins.plugins["device-plugin-census"];
 const dashFile = app.vault.getAbstractFileByPath(dv.current().file.path);
-const setWant = (id, on) => app.fileManager.processFrontMatter(dashFile, fm => {
+// Through the plugin when it's running (it also pushes the plugin's settings when starring); else edit the list here.
+const setWant = (id, on) => app.plugins.plugins["device-plugin-census"]?.setWanted ? app.plugins.plugins["device-plugin-census"].setWanted(id, on)
+  : app.fileManager.processFrontMatter(dashFile, fm => {
   const w = Array.isArray(fm.want_everywhere) ? fm.want_everywhere.map(String) : [];
   fm.want_everywhere = on ? (w.includes(id) ? w : [...w, id]) : w.filter(x => x !== id); });
 const btn = (text, title, fn) => { const b = document.createElement("button"); b.textContent = text; b.title = title;
@@ -113,15 +122,15 @@ else dv.table(["Plugin", ...devs.map(d => d.device), "Not enabled on", ""], want
 
 ## Shared plugin settings
 
-A device shares a plugin's settings (Device Plugin Census settings → *Shared plugin settings*), and the other devices with that plugin offer to apply them. Keys that look like passwords, tokens or API keys are never shared. ✅ same · ≠ different · ✖ declined on that device · — not installed
+Push a plugin's settings from one device (Device Plugin Census settings → *Shared plugin settings*, or star a plugin here from a device that has it), and every device with that plugin applies them on its next check. Changes made on one device stay until the next push; every push is kept in a history. Keys that look like passwords, tokens or API keys are never shared. ✅ same · ✎ changed on that device since the last push · ≠ new push not applied yet · ✖ keeps its own settings (not synced) · — not installed
 
 \`\`\`dataviewjs
 const folder = app.plugins.plugins["device-plugin-census"]?.dataFolder?.() ?? "${DEFAULT_FOLDER}";
 const devs = dv.pages(\`"\${folder}"\`).where(p => p.device && p.census_version).sort(p => p.device);
 const shared = dv.pages(\`"\${folder}"\`).where(p => p.census_shared_settings && p.plugin).sort(p => p.plugin_name);
-const mark = { same: "✅", different: "≠", declined: "✖" };
+const mark = { same: "✅", local: "✎", different: "≠", declined: "✖" };
 if (!shared.length) dv.paragraph("_Nothing shared yet._");
-else dv.table(["Settings", "Shared from", "Saved", ...devs.map(d => d.device)], shared.map(s => [s.file.link, s.from_device, String(s.saved || "").slice(0, 10),
+else dv.table(["Settings", "Pushed from", "Pushed", ...devs.map(d => d.device)], shared.map(s => [s.file.link, s.from_device, String(s.saved || "").slice(0, 10),
   ...devs.map(d => mark[(d.settings_status || {})[s.plugin]] || "—")]));
 \`\`\`
 
@@ -135,7 +144,9 @@ const mob = new Set(devs.filter(d => /^(android|ipad|iphone)/.test(String(d.plat
 const all = new Map();
 const wanted = new Set((dv.current().want_everywhere || []).map(String));
 const dashFile = app.vault.getAbstractFileByPath(dv.current().file.path);
-const setWant = (id, on) => app.fileManager.processFrontMatter(dashFile, fm => {
+// Through the plugin when it's running (it also pushes the plugin's settings when starring); else edit the list here.
+const setWant = (id, on) => app.plugins.plugins["device-plugin-census"]?.setWanted ? app.plugins.plugins["device-plugin-census"].setWanted(id, on)
+  : app.fileManager.processFrontMatter(dashFile, fm => {
   const w = Array.isArray(fm.want_everywhere) ? fm.want_everywhere.map(String) : [];
   fm.want_everywhere = on ? (w.includes(id) ? w : [...w, id]) : w.filter(x => x !== id); });
 const btn = (text, title, fn) => { const b = document.createElement("button"); b.textContent = text; b.title = title;
@@ -165,7 +176,7 @@ dv.table(["★", "Plugin", "GitHub", "What it does", ...names, "On"], rows);
 
 1. Install **BRAT** from Community plugins, then BRAT → *Add beta plugin* → \`nowell-morris/obsidian-device-plugin-census\`.
 2. Enable **Device Plugin Census** and set the device name in its settings (phones and tablets need this once).
-3. Optional: **Move and restart** in its settings gives the device its own config folder, \`.obsidian-<device name>\`. Afterwards **Delete old folder** removes the original.
+3. Optional: **Move and restart** in its settings gives the device its own config folder, \`.obsidian-<device name>\`. The old folder is kept; read **Please read first** there before deleting it yourself.
 
 The device shows up here within about 15 seconds of Obsidian starting.
 `;
@@ -187,6 +198,8 @@ ${REMOVED_HEADER}
 const ghLink = u => !u ? '' : u.includes('github.com/') ? `[${u.replace(/^https:\/\/github\.com\//, '')}](${u})` : `[site](${u})`;
 
 // "apiKey" -> ["api", "key"]; "useKeyupEvents" -> ["use", "keyup", "events"] (not a secret).
+// Rows with several buttons wrap instead of running off narrow screens.
+const wrapButtons = st => { const c = st.controlEl; c.style.flexWrap = 'wrap'; c.style.justifyContent = 'flex-end'; c.style.gap = '6px'; return st; };
 const keyWords = k => String(k).replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 const isSecretKey = k => { const w = keyWords(k); return w.some(x => SECRET_WORDS.has(x)) || SECRET_WORDS.has(w.join('')); };
 // Copy of a plugin's settings without secret-looking keys (at any depth); also returns their paths.
@@ -205,7 +218,7 @@ function stripSecrets(v, path = '', removed = []) {
 }
 // Shared settings only set the keys they contain; other local keys are kept.
 const settingsDiffer = (local, shared) => Object.keys(shared || {}).some(k => JSON.stringify((local || {})[k]) !== JSON.stringify(shared[k]));
-const sharedNoteText = (id, name, device, saved, data, removed) => `---
+const sharedNoteText = (id, name, device, saved, data, removed, historyLink) => `---
 census_shared_settings: true
 plugin: ${JSON.stringify(id)}
 plugin_name: ${JSON.stringify(name)}
@@ -216,11 +229,20 @@ tags:
 ---
 # Settings for ${name}
 
-Shared from **${device}** by Device Plugin Census. Other devices with ${name} installed offer to apply these settings (their own copy is backed up first, and keys not listed here are kept). To change them, change the plugin's settings on any device and press *Share* in Device Plugin Census settings there. Delete this note to stop sharing.
-${removed.length ? `\nLeft out because they look like secrets: ${removed.map(r => '`' + r + '`').join(', ')}.\n` : ''}
+Pushed from **${device}** by Device Plugin Census. Every device with ${name} installed applies these settings on its next check (when Obsidian starts, every 15 minutes, or *Check now*), backing up its own copy first; keys not listed here are kept. A device only overwrites its settings when there's a new push, so changes made on one device stay until the next push. To push new settings, change them on any device and press *Push from here* in Device Plugin Census settings. Every push is kept in [[${historyLink}|the history]], where an earlier version can be pushed again. Delete this note to stop sharing.
+${removed.length ? `\nLeft out because they look like secrets: ${removed.map(r => '`' + r + '`').join(', ')}\n` : ''}
 \`\`\`json
 ${JSON.stringify(data, null, 2)}
 \`\`\`
+`;
+const historyText = (id, name) => `---
+census_settings_history: ${JSON.stringify(id)}
+tags:
+  - device-plugin-census
+---
+# Settings history for ${name}
+
+Every push of ${name}'s shared settings, oldest first, added by Device Plugin Census. To use an earlier version on every device again, open Device Plugin Census settings → *Shared plugin settings* → *History…*
 `;
 
 module.exports = class DevicePluginCensus extends Plugin {
@@ -235,13 +257,13 @@ module.exports = class DevicePluginCensus extends Plugin {
       if (this.fileName) break;
     }
     this.addSettingTab(new CensusSettings(this.app, this));
-    this.addCommand({ id: 'update-now', name: 'Update this device now', callback: () => this.run(true) });
+    this.addCommand({ id: 'update-now', name: 'Check now (report this device, offer wanted plugins, apply pushed settings)', callback: () => this.run(true) });
     this.addCommand({ id: 'check-wanted', name: 'Check wanted plugins (want_everywhere) on this device', callback: () => this.checkWanted(true) });
     this.addCommand({ id: 'toggle-wanted', name: 'Add or remove a plugin on the want_everywhere list', callback: () => this.openWantPicker() });
-    this.addCommand({ id: 'share-settings', name: "Share a plugin's settings from this device", callback: () => new SharePickModal(this.app, this).open() });
+    this.addCommand({ id: 'share-settings', name: "Push a plugin's settings from this device to every device", callback: () => new SharePickModal(this.app, this).open() });
     this.addCommand({ id: 'create-dashboard', name: 'Create dashboard note', callback: () => this.createDashboard() });
     this.addCommand({ id: 'move-config-folder', name: 'Move config folder to .obsidian-<device name> and restart', callback: () => this.moveConfig() });
-    this.addCommand({ id: 'remove-old-config-folder', name: 'Delete the old config folder (after a move)', callback: () => this.removeOldConfig(false) });
+    this.addCommand({ id: 'config-folder-info', name: 'About config folders: moving, syncing and deleting the old one', callback: () => new ConfigFolderModal(this.app, this).open() });
     this.app.workspace.onLayoutReady(() => {
       // Give other plugins time to finish loading before reading the enabled list.
       window.setTimeout(() => this.run(false), 15000);
@@ -309,7 +331,7 @@ module.exports = class DevicePluginCensus extends Plugin {
       lines.splice(last + 1, 0, ...rows);
       return lines.join('\n') + '\n';
     });
-    new Notice(`Device Plugin Census: logged ${gone.length} removed plugin${gone.length > 1 ? 's' : ''} in ${file.path}.`, 8000);
+    new Notice(`Device Plugin Census: logged ${gone.length} removed plugin${gone.length > 1 ? 's' : ''} in ${file.path}`, 8000);
   }
 
   async saveSetting(key, value) {
@@ -406,7 +428,7 @@ module.exports = class DevicePluginCensus extends Plugin {
     if (dir) await this.ensureFolder(dir);
     const rem = this.findRemovedNote();
     const file = await this.app.vault.create(path, dashboardText(this.linkTo(rem ? rem.path : this.removedPath())));
-    if (!open) { new Notice(`Device Plugin Census: created the dashboard, ${path}.`, 8000); return; }
+    if (!open) { new Notice(`Device Plugin Census: created the dashboard: ${path}`, 8000); return; }
     await this.app.workspace.getLeaf(true).openFile(file);
     if (!this.app.plugins.enabledPlugins.has('dataview')) {
       new Notice('Device Plugin Census: the dashboard needs the Dataview plugin, with JavaScript queries turned on.', 12000);
@@ -426,26 +448,20 @@ module.exports = class DevicePluginCensus extends Plugin {
   async moveConfig() {
     const a = this.app.vault.adapter, cur = this.app.vault.configDir, target = this.targetConfigDir();
     if (!target) { new Notice('Device Plugin Census: set a device name first (in its settings).', 10000); return; }
-    if (cur === target) { new Notice(`Device Plugin Census: already using ${target}.`); return; }
+    if (cur === target) { new Notice(`Device Plugin Census: already using ${target}`); return; }
     if (await a.exists(target)) { new Notice(`Device Plugin Census: ${target} already exists, so nothing was copied. Delete it or choose another device name.`, 15000); return; }
     new Notice(`Device Plugin Census: copying ${cur} to ${target}…`, 8000);
     try { await this.copyDir(cur, target); }
     catch (e) { new Notice('Device Plugin Census: copy failed, nothing was switched. ' + e, 15000); return; }
     this.setLocal(OLD_DIR_KEY, cur);
     window.localStorage.setItem(this.app.appId + '-config', target);
-    new Notice(`Device Plugin Census: restarting with ${target}. The old ${cur} is kept until you delete it.`, 8000);
+    new Notice(`Device Plugin Census: restarting. The old config folder is kept until you delete it. Now using: ${target}`, 8000);
     window.setTimeout(() => window.location.reload(), 2500);
   }
 
-  async removeOldConfig(skipConfirm) {
-    const a = this.app.vault.adapter, cur = this.app.vault.configDir;
-    const old = this.local(OLD_DIR_KEY) || '.obsidian';
-    if (old === cur || !/^\.obsidian/.test(old)) { new Notice(`Device Plugin Census: ${cur} is in use; nothing to delete.`); return; }
-    if (!(await a.exists(old))) { new Notice(`Device Plugin Census: ${old} is already gone.`); this.setLocal(OLD_DIR_KEY, null); return; }
-    const go = async () => { await a.rmdir(old, true); this.setLocal(OLD_DIR_KEY, null); new Notice(`Device Plugin Census: deleted ${old}.`); };
-    if (skipConfirm) return go();
-    new ConfirmModal(this.app, `Delete ${old}?`, `This device now uses ${cur}. Check your plugins and theme look right first. ${old} will be deleted from this device only.`, go).open();
-  }
+  // The old config folder after a move (this device only); the census never deletes it.
+  oldConfigDir() { const o = this.local(OLD_DIR_KEY); return o && o !== this.app.vault.configDir ? o : ''; }
+  vaultPath() { try { return this.app.vault.adapter.getBasePath?.() || ''; } catch (e) { return ''; } }
 
   // ---- Community plugin list (cached on this device, refreshed weekly) ----
   loadCatalog() {
@@ -534,6 +550,10 @@ module.exports = class DevicePluginCensus extends Plugin {
       fm.want_everywhere = on ? (w.includes(id) ? w : [...w, id]) : w.filter(x => x !== id);
     });
     await new Promise(r => window.setTimeout(r, 300));   // let the metadata cache catch up before redraws
+    if (on && id !== this.manifest.id && (this.app.plugins.manifests || {})[id] && !this.sharedNotes().some(s => s.id === id)) {
+      if (await this.shareSettings(id, { quiet: true, noRun: true }))
+        new Notice(`Device Plugin Census: ${this.nameOf(id) || id} is wanted everywhere, and its settings on ${this.deviceName()} are now the shared copy. Other devices apply them on their next check.`, 10000);
+    }
     return true;
   }
   async decline(id) { this.setDeclined([...this.declined(), id]); await this.run(false); }
@@ -580,83 +600,166 @@ module.exports = class DevicePluginCensus extends Plugin {
   async readLocalData(id) {
     try { return JSON.parse(await this.app.vault.adapter.read(this.pluginDataPath(id))); } catch (e) { return null; }
   }
-  settingsDeclined() { try { return JSON.parse(this.local(SETTINGS_DECLINED_KEY) || '{}') || {}; } catch (e) { return {}; } }
-  setSettingsDeclined(id, saved) {
-    const d = this.settingsDeclined();
-    if (saved) d[id] = saved; else delete d[id];
-    this.setLocal(SETTINGS_DECLINED_KEY, Object.keys(d).length ? JSON.stringify(d) : null);
+  // Per-device maps in local storage (never synced).
+  localMap(key) { try { const v = JSON.parse(this.local(key) || '{}'); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch (e) { return {}; } }
+  setLocalMap(key, id, val) {
+    const d = this.localMap(key);
+    if (val) d[id] = val; else delete d[id];
+    this.setLocal(key, Object.keys(d).length ? JSON.stringify(d) : null);
+  }
+  optedOut(id) { return !!this.localMap(SETTINGS_DECLINED_KEY)[id]; }
+  setOptOut(id, on) { this.setLocalMap(SETTINGS_DECLINED_KEY, id, on ? '1' : null); }
+  syncedStamp(id) { return String(this.localMap(SETTINGS_SYNCED_KEY)[id] || ''); }
+  setSynced(id, saved) { this.setLocalMap(SETTINGS_SYNCED_KEY, id, saved || null); }
+  autoApply() { return this.settings.autoApplySettings !== false; }
+
+  // ---- Settings history: <shared folder>/History/<plugin id> history.md, one section per push ----
+  historyPath(id) { return normalizePath(`${this.sharedFolder()}/${HISTORY_SUB}/${id} history.md`); }
+  async appendHistory(id, name, device, saved, data, note) {
+    const path = this.historyPath(id);
+    const entry = `\n## ${saved} · from ${device}${note ? ' · ' + note : ''}\n\n\`\`\`json\n${JSON.stringify(data, null, 2)}\n\`\`\`\n`;
+    const f = this.app.vault.getAbstractFileByPath(path);
+    if (f instanceof TFile) await this.app.vault.append(f, entry);
+    else { await this.ensureFolder(path.split('/').slice(0, -1).join('/')); await this.app.vault.create(path, historyText(id, name) + entry); }
+  }
+  // Newest first: [{ saved, from, note, data }]
+  async readHistory(id) {
+    const f = this.app.vault.getAbstractFileByPath(this.historyPath(id));
+    if (!(f instanceof TFile)) return [];
+    const out = [], re = /^## (\S+) · from ([^·\n]+?)(?: · ([^\n]+))?\n\n```json\n([\s\S]*?)\n```/gm;
+    const text = await this.app.vault.cachedRead(f);
+    let m;
+    while ((m = re.exec(text))) { try { out.push({ saved: m[1], from: m[2].trim(), note: m[3] || '', data: JSON.parse(m[4]) }); } catch (e) { /* skip a damaged entry */ } }
+    return out.reverse();
   }
 
-  // Writes this device's settings for a plugin to its shared note (secrets left out).
-  async shareSettings(id) {
-    const m = (this.app.plugins.manifests || {})[id];
-    if (!m) { new Notice(`Device Plugin Census: ${id} isn't installed here.`); return; }
-    if (id === this.manifest.id) { new Notice("Device Plugin Census: its own settings already sync with the vault's plugin settings."); return; }
-    const data = await this.readLocalData(id);
-    if (!data || typeof data !== 'object') { new Notice(`Device Plugin Census: ${m.name} has no saved settings here yet. Change one of its settings first.`, 10000); return; }
-    const { clean, removed } = stripSecrets(data);
-    const text = sharedNoteText(id, m.name || id, this.deviceName(), new Date().toISOString().replace(/\.\d+Z$/, 'Z'), clean, removed);
+  // Makes data the shared copy for every device (and records it in the history).
+  async writeShared(id, name, data, removed, note) {
+    const saved = new Date().toISOString().replace(/\.\d+Z$/, 'Z'), device = this.deviceName();
+    const text = sharedNoteText(id, name, device, saved, data, removed, this.linkTo(this.historyPath(id)));
     const existing = this.sharedNotes().find(s => s.id === id);
     if (existing) await this.app.vault.modify(existing.file, text);
     else { await this.ensureFolder(this.sharedFolder()); await this.app.vault.create(normalizePath(`${this.sharedFolder()}/${id}.md`), text); }
-    new Notice(`Device Plugin Census: shared ${m.name}'s settings from ${this.deviceName()}.` + (removed.length ? ` Left out (look like secrets): ${removed.join(', ')}.` : ''), 10000);
+    await this.appendHistory(id, name, device, saved, data, note);
+    this.setSynced(id, saved);   // this device already has these settings
+    return saved;
+  }
+
+  // Pushes this device's settings for a plugin to every device (secrets left out).
+  async shareSettings(id, opts = {}) {
+    const m = (this.app.plugins.manifests || {})[id];
+    if (!m) { if (!opts.quiet) new Notice(`Device Plugin Census: ${id} isn't installed here.`); return false; }
+    if (id === this.manifest.id) { if (!opts.quiet) new Notice("Device Plugin Census: its own settings already sync with the vault's plugin settings."); return false; }
+    const data = await this.readLocalData(id);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) { if (!opts.quiet) new Notice(`Device Plugin Census: ${m.name} has no saved settings here yet. Change one of its settings first.`, 10000); return false; }
+    const { clean, removed } = stripSecrets(data);
+    await this.writeShared(id, m.name || id, clean, removed, '');
+    if (!opts.quiet) new Notice(`Device Plugin Census: pushed ${m.name}'s settings from ${this.deviceName()}. Other devices apply them on their next check.` + (removed.length ? ` Left out because they look like secrets: ${removed.join(', ')}` : ''), 10000);
+    if (!opts.noRun) await this.run(false);
+    return true;
+  }
+  // Pushes an earlier version from the history to every device, and applies it here.
+  async restoreVersion(id, name, entry) {
+    await this.writeShared(id, name, entry.data, [], `restored from ${entry.saved}`);
+    if ((this.app.plugins.manifests || {})[id]) await this.applyData(id, entry.data);
+    new Notice(`Device Plugin Census: pushed ${name}'s settings from ${entry.saved.replace('T', ' ').replace('Z', ' UTC')} to every device.`, 10000);
     await this.run(false);
   }
 
-  // Each shared note with how this device compares: same, different, declined, not installed.
+  // Each shared note with how this device compares to it.
   async settingsStatus() {
-    const pm = this.app.plugins, en = pm.enabledPlugins || new Set(), dec = this.settingsDeclined(), me = this.deviceName();
+    const pm = this.app.plugins, en = pm.enabledPlugins || new Set();
     const out = [];
     for (const s of this.sharedNotes()) {
       const m = (pm.manifests || {})[s.id];
-      const r = { ...s, name: (m && m.name) || s.name, installed: !!m, enabled: en.has(s.id), mine: s.from === me };
+      const r = { ...s, name: (m && m.name) || s.name, installed: !!m, enabled: en.has(s.id), optedOut: this.optedOut(s.id) };
+      r.synced = this.syncedStamp(s.id) === s.saved;   // this device has applied (or pushed) this push
       if (m) {
         r.data = await this.readShared(s.file);
         r.same = !!r.data && !settingsDiffer(await this.readLocalData(s.id), r.data);
-        r.declined = !r.same && dec[s.id] === s.saved;
+        r.localEdit = !r.same && r.synced;               // changed here after the last push
       }
       out.push(r);
     }
     return out;
   }
-  // Offered in the popup: installed here, different, not declined, shared by another device.
-  async pendingSettings() { return (await this.settingsStatus()).filter(s => s.installed && s.data && !s.same && !s.declined && !s.mine); }
+  // Local changes made after the last push, not yet answered for that push (popup).
+  async pendingLocal() {
+    const ack = this.localMap(LOCAL_ACK_KEY);
+    return (await this.settingsStatus()).filter(s => s.localEdit && !s.optedOut && ack[s.id] !== s.saved);
+  }
+  ackLocal(s) { this.setLocalMap(LOCAL_ACK_KEY, s.id, s.saved); }
+  localRow(el, s, done) {
+    wrapButtons(new Setting(el)).setName(`${s.name}: changed on this device`)
+      .setDesc(`You changed ${s.name}'s settings here after the last push (from ${s.from}, ${s.saved.slice(0, 10)}). They stay as they are until someone pushes again; the next push replaces them.`)
+      .addButton(b => b.setButtonText('Push to every device').setCta().onClick(async () => { await this.shareSettings(s.id); done(); }))
+      .addButton(b => b.setButtonText("Keep mine (don't sync here)").onClick(async () => { this.setOptOut(s.id, true); await this.run(false); done(); }))
+      .addButton(b => b.setButtonText('Undo my change').onClick(async () => { await this.applySettings(s); done(); }))
+      .addButton(b => b.setButtonText('Leave for now').onClick(() => { this.ackLocal(s); done(); }));
+  }
+  // Offered in the popup only when automatic applying is off.
+  async pendingSettings() {
+    if (this.autoApply()) return [];
+    return (await this.settingsStatus()).filter(s => s.installed && s.data && !s.same && !s.optedOut && !s.synced);
+  }
 
   // Backs up data.json, writes the shared keys over it and reloads the plugin.
+  async applyData(id, shared) {
+    const a = this.app.vault.adapter, pm = this.app.plugins, path = this.pluginDataPath(id);
+    let local = {};
+    if (await a.exists(path)) { const raw = await a.read(path); await a.write(path + '.census-backup', raw); try { local = JSON.parse(raw) || {}; } catch (e) { local = {}; } }
+    else { const dir = path.split('/').slice(0, -1).join('/'); if (!(await a.exists(dir))) await a.mkdir(dir); }
+    await a.write(path, JSON.stringify(Object.assign({}, local, shared), null, 2));
+    if (pm.enabledPlugins.has(id)) { await pm.disablePlugin(id); await pm.enablePlugin(id); }
+  }
   async applySettings(s) {
-    const a = this.app.vault.adapter, pm = this.app.plugins, path = this.pluginDataPath(s.id);
     const shared = s.data || await this.readShared(s.file);
-    if (!shared) { new Notice(`Device Plugin Census: couldn't read the settings in ${s.file.path}.`, 10000); return; }
+    if (!shared) { new Notice(`Device Plugin Census: couldn't read the settings in ${s.file.path}`, 10000); return; }
     try {
-      let local = {};
-      if (await a.exists(path)) { const raw = await a.read(path); await a.write(path + '.census-backup', raw); try { local = JSON.parse(raw) || {}; } catch (e) { local = {}; } }
-      await a.write(path, JSON.stringify(Object.assign({}, local, shared), null, 2));
-      if (pm.enabledPlugins.has(s.id)) { await pm.disablePlugin(s.id); await pm.enablePlugin(s.id); }
-      this.setSettingsDeclined(s.id, null);
-      new Notice(`Device Plugin Census: applied the shared settings to ${s.name}. The old ones are in ${path}.census-backup.`, 10000);
+      await this.applyData(s.id, shared);
+      this.setSynced(s.id, s.saved);
+      new Notice(`Device Plugin Census: applied the shared settings to ${s.name} (old settings backed up first).`, 10000);
     } catch (e) { new Notice(`Device Plugin Census: couldn't apply ${s.name}'s settings. ${e}`, 12000); }
     await this.run(false);
   }
-  async declineSettings(s) { this.setSettingsDeclined(s.id, s.saved); await this.run(false); }
+  // Called on every check: apply each push this device hasn't applied yet.
+  async syncSettings() {
+    if (!this.autoApply()) return;
+    const done = [];
+    for (const s of await this.settingsStatus()) {
+      if (!s.installed || !s.data || s.optedOut || s.synced || s.id === this.manifest.id) continue;
+      if (!s.same) {
+        try { await this.applyData(s.id, s.data); done.push(s.name); }
+        catch (e) { console.error('Device Plugin Census: could not apply shared settings for ' + s.id, e); continue; }
+      }
+      this.setSynced(s.id, s.saved);
+    }
+    if (done.length) new Notice(`Device Plugin Census: applied newly pushed settings to ${done.join(', ')} (old settings backed up first).`, 10000);
+  }
 
-  settingsRow(el, s, done, leaving) {
-    const row = new Setting(el).setName(`${s.name} settings`);
-    const when = s.saved ? s.saved.slice(0, 10) : '?';
-    if (!s.installed) { row.setDesc(`Shared from ${s.from} (${when}). Not installed here.`); return; }
-    if (!s.data) { row.setDesc(`Shared from ${s.from}, but ${s.file.path} has no readable settings block.`); return; }
-    if (s.same) row.setDesc(`Same as the copy shared from ${s.from} (${when}).`);
-    else if (s.mine) row.setDesc(`Changed here since you shared it (${when}). Share again to update the other devices, or apply the shared copy to undo.`);
-    else if (s.declined) row.setDesc(`Differs from the copy shared from ${s.from} (${when}); you said no on this device.`);
-    else row.setDesc(`Differs from the copy shared from ${s.from} (${when}). Apply backs up this device's settings first.`);
-    if (!s.same) row.addButton(b => { b.setButtonText('Apply').onClick(async () => { await this.applySettings(s); done(); }); if (!s.mine) b.setCta(); });
-    if (!s.same && !s.mine && !s.declined) row.addButton(b => b.setButtonText('Not on this device').onClick(async () => { await this.declineSettings(s); done(); }));
-    row.addButton(b => b.setButtonText(s.mine ? 'Share again' : 'Share from here').onClick(async () => { await this.shareSettings(s.id); done(); }));
+  settingsRow(el, s, done) {
+    const row = wrapButtons(new Setting(el).setName(`${s.name} settings`));
+    const when = s.saved ? s.saved.slice(0, 10) : '?', src = `pushed from ${s.from} (${when})`;
+    if (!s.installed) { row.setDesc(`Shared copy ${src}. Not installed here; it's applied once the plugin is.`); }
+    else if (!s.data) { row.setDesc(`Shared copy ${src}, but its note has no readable settings block. Note: ${s.file.path}`); }
+    else if (s.optedOut) row.setDesc(`Not synced on this device (you turned it off here). Shared copy ${src}.`);
+    else if (s.same) row.setDesc(`Same as the shared copy ${src}.`);
+    else if (s.localEdit) row.setDesc(`Changed on this device after the last push (${src}). Your change stays until someone pushes again; the next push replaces it. Push from here makes it every device's settings, Don't sync here keeps it on this device only, and Re-apply shared undoes it.`);
+    else row.setDesc(`A newer shared copy is waiting: ${src}.` + (this.autoApply() ? ' It is applied on the next check.' : ''));
+    if (s.installed && s.data && !s.same && !s.optedOut) row.addButton(b => b.setButtonText(s.localEdit ? 'Re-apply shared (undo the local change)' : 'Apply now').onClick(async () => { await this.applySettings(s); done(); }));
+    if (s.installed) row.addButton(b => b.setButtonText('Push from here').onClick(async () => { await this.shareSettings(s.id); done(); }));
+    row.addButton(b => b.setButtonText('History…').onClick(() => new HistoryModal(this.app, this, s.id, s.name, done).open()));
+    if (s.installed) row.addButton(b => b.setButtonText(s.optedOut ? 'Sync here again' : "Don't sync here").onClick(async () => {
+      this.setOptOut(s.id, !s.optedOut);
+      if (s.optedOut) this.setSynced(s.id, null);   // turning sync back on applies the current push
+      await this.run(false); done();
+    }));
   }
 
   // Pop up once per session for each wanted plugin this device lacks (not declined).
   async checkWanted(force) {
     if (!force && this.settings.promptWanted === false) return;
-    const keys = [...(await this.pendingWanted()).map(w => 'p:' + w.id), ...(await this.pendingSettings()).map(s => 's:' + s.id + s.saved)];
+    const keys = [...(await this.pendingWanted()).map(w => 'p:' + w.id), ...(await this.pendingSettings()).map(s => 's:' + s.id + s.saved), ...(await this.pendingLocal()).map(s => 'l:' + s.id + s.saved)];
     if (!force && !keys.some(k => !this.wantedShown.has(k))) return;
     for (const k of keys) this.wantedShown.add(k);
     new WantedModal(this.app, this).open();
@@ -680,7 +783,7 @@ module.exports = class DevicePluginCensus extends Plugin {
   // One row with its buttons, for the popup and the settings tab. done() redraws;
   // leaving() runs before Community plugins opens on top.
   wantedRow(el, w, done, leaving) {
-    const s = new Setting(el).setName(w.name + (w.name !== w.id ? ` (${w.id})` : ''));
+    const s = wrapButtons(new Setting(el)).setName(w.name + (w.name !== w.id ? ` (${w.id})` : ''));
     if (w.unknown) {
       s.setDesc("⚠ Unknown plugin ID: it isn't in the community list and no device has it, so it's probably mistyped. Remove it, then add the right plugin by name (★ on the dashboard or the Add command).");
       s.addButton(b => b.setButtonText('Remove from list').setWarning().onClick(async () => { await this.setWanted(w.id, false); done(); }));
@@ -731,9 +834,10 @@ module.exports = class DevicePluginCensus extends Plugin {
     })).sort((a, b) => a.name.localeCompare(b.name));
 
     const on = plugins.filter(p => p.enabled), off = plugins.filter(p => !p.enabled);
+    try { await this.syncSettings(); } catch (e) { console.error('Device Plugin Census: applying shared settings failed', e); }
     const sstat = {};
     try {
-      for (const x of await this.settingsStatus()) if (x.installed && x.data) sstat[x.id] = x.same ? 'same' : x.declined ? 'declined' : 'different';
+      for (const x of await this.settingsStatus()) if (x.installed && x.data) sstat[x.id] = x.same ? 'same' : x.optedOut ? 'declined' : x.localEdit ? 'local' : 'different';
     } catch (e) { console.error('Device Plugin Census: shared settings check failed', e); }
     const fm = [
       '---',
@@ -793,14 +897,70 @@ module.exports = class DevicePluginCensus extends Plugin {
   }
 };
 
+// Read-only notes about config folders. The census never deletes a config folder.
+class ConfigFolderModal extends Modal {
+  constructor(app, plugin) { super(app); this.p = plugin; }
+  onOpen() {
+    const p = this.p, c = this.contentEl, cur = this.app.vault.configDir, old = p.oldConfigDir() || '.obsidian';
+    const vault = p.vaultPath(), sep = vault.includes('\\') ? '\\' : '/', full = d => vault ? vault + sep + d : d;
+    this.titleEl.setText('About config folders');
+    const h = t => c.createEl('h4', { text: t }), para = t => c.createEl('p', { text: t });
+    const list = items => { const ul = c.createEl('ul'); for (const i of items) ul.createEl('li', { text: i }); };
+    const link = (t, url) => { const a = c.createEl('a', { text: t, href: url }); a.setAttr('target', '_blank'); return a; };
+
+    h('What this is about');
+    para("This only matters if you use this vault on more than one device, which means the vault is being synced. It's the same setting as Settings → Files and links → Override config folder.");
+    para("Devices can share one config folder (for example .obsidian): then they all have the same plugins and settings, which some people want, and the census works fine. But the census compares config folders, so to see differences between devices, at least two devices have to use different config folders, otherwise there's nothing to compare. A folder per device (.obsidian-<device name>) is the simplest way.");
+    list([
+      `This vault: ${vault || '(the vault folder on this device)'}`,
+      `Config folder in use on this device: ${full(cur)}`,
+      `Old config folder on this device: ${full(old)}${old === cur ? ' (the same one: nothing has been moved yet)' : ''}`,
+    ]);
+
+    h('Moving is safe');
+    para("Move copies the config folder to the new name, points Obsidian at the copy and restarts. Obsidian always finds its settings through that one setting, so nothing else in Obsidian needs to change. The old folder is not changed or deleted.");
+
+    h('Syncing (and therefore backing up) the new folder');
+    para("Config folders are hidden folders (their names start with a dot), and every sync method treats them differently. Check yours, and decide whether the new .obsidian-<device name> folder should be synced. If it isn't synced anywhere, it isn't backed up either.");
+    list([
+      'Obsidian Sync: has its own settings for syncing the vault configuration. Check them on each device after moving.',
+      'Dropbox, iCloud Drive, OneDrive, Google Drive and similar: usually sync hidden folders like any other folder.',
+      'Syncthing: syncs hidden folders unless they match a pattern in .stignore.',
+      'git: depends on your .gitignore.',
+    ]);
+    para("Syncing every device's config folder to every device is harmless (each device only uses its own), it just takes some space.");
+
+    h('Should I delete the old folder? Here be dragons!');
+    para("Device Plugin Census will not delete it for you. You can delete it yourself once you're confident nothing needs it. Before you do:");
+    list([
+      'Make a backup of the whole vault first.',
+      `Make sure no other device still uses ${old}. With syncing, deleting it here can delete it on every device.`,
+      `Make sure nothing else on this computer uses the path ${full(old)}: scripts, backup jobs, other apps or shortcuts. If something does, keep the folder, or replace it with a link to the new folder (see below).`,
+      `Check the folder name carefully. ${old} is a hidden folder inside your vault. It is NOT your vault: a vault is often itself called "Obsidian" (for example Documents/Obsidian), and deleting that deletes all your notes. If you can't see hidden folders, don't guess.`,
+    ]);
+    const lp = c.createEl('p'); lp.appendText('How to make a link instead: ');
+    lp.appendChild(link('GNU ln (Linux, macOS)', 'https://www.gnu.org/software/coreutils/manual/html_node/ln-invocation.html'));
+    lp.appendText(' · '); lp.appendChild(link('Microsoft mklink (Windows)', 'https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/mklink'));
+
+    h('Write down this recovery step');
+    para(`If Obsidian doesn't open, or opens looking as if you've lost your settings, plugins or theme: copy ${full(cur)} back to ${full('.obsidian')}, or set Settings → Files and links → Override config folder back to the folder you used before.`);
+
+    h('No warranty');
+    para('Device Plugin Census is provided as is, without warranty of any kind (MIT License). The author is not responsible for any data loss from using this plugin, including from moving, syncing or deleting config folders. Keep backups.');
+    const qp = c.createEl('p'); qp.appendText('Questions or problems: '); qp.appendChild(link('GitHub issues', ISSUES_URL));
+    new Setting(c).addButton(b => b.setButtonText('Close').setCta().onClick(() => this.close()));
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
 class ConfirmModal extends Modal {
-  constructor(app, title, text, onYes) { super(app); this.t = title; this.x = text; this.onYes = onYes; }
+  constructor(app, title, text, onYes, yes = 'Delete') { super(app); this.t = title; this.x = text; this.onYes = onYes; this.yes = yes; }
   onOpen() {
     this.titleEl.setText(this.t);
     this.contentEl.createEl('p', { text: this.x });
     new Setting(this.contentEl)
       .addButton(b => b.setButtonText('Cancel').onClick(() => this.close()))
-      .addButton(b => b.setButtonText('Delete').setWarning().onClick(async () => { this.close(); await this.onYes(); }));
+      .addButton(b => b.setButtonText(this.yes).setWarning().onClick(async () => { this.close(); await this.onYes(); }));
   }
   onClose() { this.contentEl.empty(); }
 }
@@ -842,7 +1002,7 @@ class WantPickModal extends SuggestModal {
 class SharePickModal extends SuggestModal {
   constructor(app, plugin) {
     super(app); this.p = plugin;
-    this.setPlaceholder("Plugin whose settings this device shares with the others");
+    this.setPlaceholder("Plugin whose settings this device pushes to every device");
     this.items = Object.values(app.plugins.manifests || {}).filter(m => m.id !== plugin.manifest.id)
       .map(m => ({ id: m.id, name: m.name || m.id })).sort((a, b) => a.name.localeCompare(b.name));
   }
@@ -851,14 +1011,37 @@ class SharePickModal extends SuggestModal {
   onChooseSuggestion(i) { this.p.shareSettings(i.id); }
 }
 
+// Every push of one plugin's settings; any of them can be pushed to every device again.
+class HistoryModal extends Modal {
+  constructor(app, plugin, id, name, done) { super(app); this.p = plugin; this.id = id; this.name = name; this.done = done; }
+  async onOpen() {
+    const c = this.contentEl;
+    this.titleEl.setText(`Settings history: ${this.name}`);
+    const list = await this.p.readHistory(this.id);
+    if (!list.length) { c.createEl('p', { text: 'No pushes recorded yet (history starts with 2.6.1).' }); return; }
+    c.createEl('p', { text: 'Newest first. Push this version makes it the shared copy again; every device applies it on its next check, this one right away.' });
+    list.forEach((e, i) => {
+      const keys = Object.keys(e.data || {});
+      new Setting(c).setName(`${e.saved.replace('T', ' ').replace('Z', ' UTC')} · from ${e.from}${i === 0 ? ' (current)' : ''}`)
+        .setDesc((e.note ? e.note + '. ' : '') + `${keys.length} setting${keys.length === 1 ? '' : 's'}: ${keys.slice(0, 6).join(', ')}${keys.length > 6 ? '…' : ''}`)
+        .addButton(b => b.setButtonText('Push this version').setDisabled(i === 0).onClick(() => {
+          new ConfirmModal(this.app, `Push the settings from ${e.saved.replace('T', ' ').replace('Z', ' UTC')}?`, `Every device with ${this.name} will switch to these settings on its next check, backing up its own first.`, async () => {
+            this.close(); await this.p.restoreVersion(this.id, this.name, e); if (this.done) this.done();
+          }, 'Push').open();
+        }));
+    });
+  }
+  onClose() { this.contentEl.empty(); }
+}
+
 class WantedModal extends Modal {
   constructor(app, plugin) { super(app); this.p = plugin; }
   onOpen() { this.render(); }
   async render() {
-    const p = this.p, c = this.contentEl, items = await p.pendingWanted(), sets = await p.pendingSettings();
+    const p = this.p, c = this.contentEl, items = await p.pendingWanted(), sets = await p.pendingSettings(), locals = await p.pendingLocal();
     c.empty();
-    this.titleEl.setText('Device Plugin Census: wanted plugins');
-    if (!items.length && !sets.length) {
+    this.titleEl.setText('Device Plugin Census');
+    if (!items.length && !sets.length && !locals.length) {
       c.createEl('p', { text: `Every plugin on the want_everywhere list is enabled on ${p.deviceName()} (or declined here), and shared settings match.` });
     }
     if (items.length) {
@@ -867,9 +1050,13 @@ class WantedModal extends Modal {
     }
     if (sets.length) {
       c.createEl('p', { text: `Shared settings that differ on ${p.deviceName()}. Apply copies them over this device's settings (keys not shared are kept, the old file is backed up). Nothing changes unless you press Apply.` });
-      for (const s of sets) p.settingsRow(c, s, () => this.render(), () => this.close());
+      for (const s of sets) p.settingsRow(c, s, () => this.render());
     }
-    new Setting(c).addButton(b => b.setButtonText(items.length || sets.length ? 'Later' : 'Close').onClick(() => this.close()));
+    if (locals.length) {
+      c.createEl('p', { text: `Settings you changed on ${p.deviceName()} after the last push. Nothing is lost if you close this; the census asks again next time.` });
+      for (const s of locals) p.localRow(c, s, () => this.render());
+    }
+    new Setting(c).addButton(b => b.setButtonText(items.length || sets.length || locals.length ? 'Later' : 'Close').onClick(() => this.close()));
   }
   onClose() { this.contentEl.empty(); }
 }
@@ -943,6 +1130,13 @@ class CensusSettings extends PluginSettingTab {
   display() {
     const { containerEl } = this, p = this.plugin;
     containerEl.empty();
+    // Warning first: shared settings change other plugins' settings on this device.
+    const co = containerEl.createDiv({ cls: 'callout', attr: { 'data-callout': 'warning' } });
+    co.createDiv({ cls: 'callout-title' }).createDiv({ cls: 'callout-title-inner', text: "Heads up: this plugin can change other plugins' settings on this device" });
+    const cb = co.createDiv({ cls: 'callout-content' });
+    cb.createEl('p', { text: "When a plugin installed here has shared settings (someone pressed Push for it, or starred it as wanted everywhere from a device that has it), each new push replaces this device's settings for that plugin on the next check: when Obsidian starts, every 15 minutes, or Check now. The old settings are backed up first, beside the plugin's own settings file." });
+    cb.createEl('p', { text: "Changes you make here are not overwritten right away: they stay until someone pushes again, and the census asks you what to do when it notices them (push them to every device, keep them only on this device, or undo them). To always keep this device's own settings for a plugin, use Don't sync here under Shared plugin settings below; the dashboard then shows ✖ for this device." });
+    cb.createEl('p', { text: 'Before moving or deleting a config folder, read the config folder notes (Config folder → Please read first).' });
     if (!p.isSetUp()) new Setting(containerEl)
       .setName('Set up this device')
       .setDesc("This device hasn't written its note yet. Setup shows what's already in the vault before anything is written.")
@@ -974,14 +1168,20 @@ class CensusSettings extends PluginSettingTab {
       .setDesc('If no dashboard note exists anywhere in the vault, create one. It is recognised by its census_dashboard property, so renaming or moving it is fine.')
       .addToggle(t => t.setValue(p.settings.autoDashboard !== false)
         .onChange(async v => { p.settings.autoDashboard = v; await p.saveData(p.settings); }));
-    const target = p.targetConfigDir();
+    const target = p.targetConfigDir(), cur = this.app.vault.configDir;
     new Setting(containerEl)
       .setName('Config folder')
-      .setDesc(this.app.vault.configDir === target
-        ? `Using ${target}.`
-        : `Using ${this.app.vault.configDir}. Move copies it to ${target || '.obsidian-<device name>'}, switches Obsidian to the copy and restarts. The old folder stays until you delete it.`)
-      .addButton(b => b.setButtonText('Move and restart').setDisabled(!target || this.app.vault.configDir === target).onClick(() => p.moveConfig()))
-      .addButton(b => b.setButtonText('Delete old folder').onClick(() => p.removeOldConfig(false)));
+      .setDesc(`The hidden folder in your vault where Obsidian keeps settings, themes and plugins. It's the same setting as Settings → Files and links → Override config folder. Devices that share one config folder have the same plugins, which is fine if that's what you want; to compare plugins between devices, at least two devices have to use different config folders (one per device, .obsidian-<device name>, is simplest). Move copies the current folder to the new name, switches Obsidian to it and restarts; Obsidian finds its settings through that setting, so moving is safe, and the old folder is left exactly as it was. In use: ${cur}` + (cur === target ? '' : ` · Move to: ${target || '(set a device name first)'}`))
+      .addButton(b => b.setButtonText('Please read first').onClick(() => new ConfigFolderModal(this.app, p).open()));
+    if (target && cur !== target) new Setting(containerEl)
+      .setName(`Move to ${target}`)
+      .setDesc('Asks first, then copies, switches and restarts. Nothing is deleted.')
+      .addButton(b => b.setButtonText('Move and restart').onClick(() =>
+        new ConfirmModal(this.app, `Move the config folder to ${target}?`, `Obsidian copies ${cur} to ${target}, switches to the copy and restarts. ${cur} isn't changed or deleted. If you haven't yet, read "Please read first" about how your sync handles the new folder.`, () => p.moveConfig(), 'Move and restart').open()));
+    new Setting(containerEl)
+      .setName('The old config folder')
+      .setDesc("The census never deletes a config folder. This explains when it's safe to delete the old one yourself.")
+      .addButton(b => b.setButtonText('Should I delete the old folder?').onClick(() => new ConfigFolderModal(this.app, p).open()));
     new Setting(containerEl).setName('Wanted plugins').setHeading();
     new Setting(containerEl)
       .setName('Offer missing wanted plugins')
@@ -1013,25 +1213,29 @@ class CensusSettings extends PluginSettingTab {
       new Setting(det).setName(m.name || m.id).setDesc(m.id)
         .addToggle(t => t.setValue(wanted.has(m.id)).onChange(v => p.setWanted(m.id, v)));
     new Setting(containerEl).setName('Shared plugin settings').setHeading();
-    containerEl.createEl('p', { cls: 'setting-item-description', text: `Share a plugin's settings from this device; other devices that have the plugin offer to apply them. They're kept as notes in ${p.sharedFolder()}. Keys that look like secrets (passwords, tokens, API keys) are left out.` });
+    containerEl.createEl('p', { cls: 'setting-item-description', text: `Push a plugin's settings from this device to every device. Each device applies a new push on its next check (when Obsidian starts, every 15 minutes, or Check now), backing up its own settings first. Changes you make on one device stay until the next push. Starring a plugin as wanted everywhere pushes its settings from that device if none are shared yet. Every push is kept in a history, so an earlier version can be pushed again. Keys that look like secrets (passwords, tokens, API keys) are never shared. Notes folder: ${p.sharedFolder()}` });
+    new Setting(containerEl)
+      .setName('Apply pushed settings automatically')
+      .setDesc('On: this device applies each new push on its next check. Off: it only offers them, in the popup and here.')
+      .addToggle(t => t.setValue(p.autoApply()).onChange(async v => { p.settings.autoApplySettings = v; await p.saveData(p.settings); redraw(); }));
     const shEl = containerEl.createDiv();
     p.settingsStatus().then(list => {
       if (!list.length) shEl.createEl('p', { text: 'Nothing shared yet.', cls: 'setting-item-description' });
-      for (const s of list) p.settingsRow(shEl, s, redraw, null);
+      for (const s of list) p.settingsRow(shEl, s, redraw);
     });
     let pick = '';
     new Setting(containerEl)
-      .setName('Share settings from this device')
+      .setName('Push settings from this device')
       .addDropdown(d => {
         d.addOption('', 'Choose a plugin…');
         for (const m of Object.values(this.app.plugins.manifests || {}).filter(m => m.id !== p.manifest.id).sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id))) d.addOption(m.id, m.name || m.id);
         d.onChange(v => { pick = v; });
       })
-      .addButton(b => b.setButtonText('Share').onClick(async () => { if (pick) { await p.shareSettings(pick); redraw(); } }));
+      .addButton(b => b.setButtonText('Push').onClick(async () => { if (pick) { await p.shareSettings(pick); redraw(); } }));
     new Setting(containerEl).setName('This device').setHeading();
     new Setting(containerEl)
-      .setName('Update now')
-      .setDesc(`Writes ${p.dataFolder()}/${p.deviceName() || '<device>'}.md`)
-      .addButton(b => b.setButtonText('Update').onClick(() => p.run(true)));
+      .setName('Check now')
+      .setDesc(`Runs this device's regular check right now instead of waiting for the next one (it runs when Obsidian starts and every 15 minutes). The check rewrites this device's census note so the dashboard shows its current plugins, offers wanted plugins this device lacks, and applies newly pushed settings. Handy right after installing or removing a plugin. It never installs a plugin by itself. Note: ${p.dataFolder()}/${p.deviceName() || '<device>'}.md`)
+      .addButton(b => b.setButtonText('Check now').onClick(async () => { await p.run(true); redraw(); }));
   }
 }
